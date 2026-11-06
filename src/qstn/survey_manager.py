@@ -61,13 +61,16 @@ from pathlib import Path
 from typing import (
     TYPE_CHECKING,
     Any,
+    Literal,
     Union,
 )
 
 import pandas as pd
+from anthropic import AsyncAnthropic
 from openai import AsyncOpenAI
 from tqdm.auto import tqdm
 
+from .inference import batch_inference as provider_batch, batch_validation
 from .inference.multimodal import (
     PromptContent,
     combine_prompt_content,
@@ -350,7 +353,7 @@ def _prepare_sequential_step(current_batch: dict[int, LLMPrompt], i: int) -> tup
 
 
 def conduct_survey_single_item(
-    model: Union["LLM", AsyncOpenAI],
+    model: Union["LLM", AsyncOpenAI, AsyncAnthropic],
     llm_prompts: LLMPrompt | list[LLMPrompt],
     client_model_name: str | None = None,
     api_concurrency: int = 10,
@@ -360,6 +363,10 @@ def conduct_survey_single_item(
     intermediate_save_file: str | None = None,
     seed: int = 42,
     inference_mode: InferenceMode = "chat",
+    *,
+    execution_mode: Literal["immediate", "batch"] = "immediate",
+    job_file: str | Path | None = None,
+    poll_interval: float = 30,
     **generation_kwargs: Any,
 ) -> list[InferenceResult]:
     """
@@ -382,6 +389,9 @@ def conduct_survey_single_item(
         seed (int): Random seed for reproducibility. Defaults to 42.
         inference_mode (str): Use "chat" for message-based models or
             "completion" for base-model text generation. Defaults to "chat".
+        execution_mode: "immediate" or deferred "batch" processing for OpenAI or Claude.
+        job_file: New saved job path, required for Batch; enables later recovery.
+        poll_interval: Seconds between Batch status checks while waiting.
         generation_kwargs: Additional generation parameters that will be given to vllm,
             vllm.SamplingParams, or OpenAI-compatible generation calls.
 
@@ -389,6 +399,29 @@ def conduct_survey_single_item(
         List(InferenceResult): A list of results containing the survey data and
             LLM responses for each provided prompt.
     """
+
+    batch_validation.validate_execution(
+        execution_mode, job_file, n_save_step, intermediate_save_file, poll_interval
+    )
+
+    if execution_mode == "batch":
+        submit_survey_single_item_batch(
+            model=model,
+            llm_prompts=llm_prompts,
+            client_model_name=client_model_name,
+            job_file=job_file,
+            seed=seed,
+            inference_mode=inference_mode,
+            **generation_kwargs,
+        )
+        return collect_survey_batch_results(
+            model,
+            job_file,
+            wait=True,
+            poll_interval=poll_interval,
+            print_progress=print_progress,
+            print_conversation=print_conversation,
+        )
 
     _intermediate_save_path_check(n_save_step, intermediate_save_file)
 
@@ -520,7 +553,7 @@ def _intermediate_save_path_check(n_save_step: int, intermediate_save_path: str)
 
 
 def conduct_survey_battery(
-    model: Union["LLM", AsyncOpenAI],
+    model: Union["LLM", AsyncOpenAI, AsyncAnthropic],
     llm_prompts: LLMPrompt | list[LLMPrompt],
     client_model_name: str | None = None,
     api_concurrency: int = 10,
@@ -531,6 +564,10 @@ def conduct_survey_battery(
     seed: int = 42,
     item_separator: str = "\n",
     inference_mode: InferenceMode = "chat",
+    *,
+    execution_mode: Literal["immediate", "batch"] = "immediate",
+    job_file: str | Path | None = None,
+    poll_interval: float = 30,
     **generation_kwargs: Any,
 ) -> list[InferenceResult]:
     """
@@ -553,6 +590,9 @@ def conduct_survey_battery(
         item_separator (str): The str that separates each question. Defaults to a newline.
         inference_mode (str): Use "chat" for message-based models or
             "completion" for base-model text generation. Defaults to "chat".
+        execution_mode: "immediate" or deferred "batch" processing for OpenAI or Claude.
+        job_file: New saved job path, required for Batch; enables later recovery.
+        poll_interval: Seconds between Batch status checks while waiting.
         generation_kwargs: Additional generation parameters that will be given
             to vllm, vllm.SamplingParams, or OpenAI-compatible generation calls.
 
@@ -560,6 +600,30 @@ def conduct_survey_battery(
         List(InferenceResult): A list of results containing the survey data and
             LLM responses for each provided prompt.
     """
+    batch_validation.validate_execution(
+        execution_mode, job_file, n_save_step, intermediate_save_file, poll_interval
+    )
+
+    if execution_mode == "batch":
+        submit_survey_battery_batch(
+            model=model,
+            llm_prompts=llm_prompts,
+            client_model_name=client_model_name,
+            job_file=job_file,
+            seed=seed,
+            item_separator=item_separator,
+            inference_mode=inference_mode,
+            **generation_kwargs,
+        )
+        return collect_survey_batch_results(
+            model,
+            job_file,
+            wait=True,
+            poll_interval=poll_interval,
+            print_progress=print_progress,
+            print_conversation=print_conversation,
+        )
+
     _intermediate_save_path_check(n_save_step, intermediate_save_file)
 
     llm_prompts = _normalize_llm_prompts(llm_prompts)
@@ -933,3 +997,374 @@ class SurveyCreator:
 
 if __name__ == "__main__":
     pass
+
+
+def _submit_survey_batch(
+    model: AsyncOpenAI | AsyncAnthropic,
+    llm_prompts: LLMPrompt | list[LLMPrompt],
+    client_model_name: str,
+    job_file: str | Path,
+    presentation: QuestionnairePresentation,
+    seed: int,
+    inference_mode: InferenceMode,
+    item_separator: str,
+    generation_kwargs: dict[str, Any],
+) -> provider_batch.BatchSurveyJob:
+    from . import __version__
+    from .inference.batch_serialization import snapshot
+    from .inference.multimodal import build_user_content
+    from .inference.remote_inference import (
+        _build_chat_request,
+        _create_structured_params,
+        _update_logprob_kwargs,
+    )
+
+    questionnaires, inference_mode = batch_validation.validate_inputs(
+        model,
+        _normalize_llm_prompts(llm_prompts),
+        client_model_name,
+        inference_mode,
+        generation_kwargs,
+    )
+
+    # Snapshot first: reject custom types and freeze local media before any provider writes.
+
+    provider = provider_batch._provider(model)
+
+    snapshots = snapshot(questionnaires)
+
+    start_token = generation_kwargs.pop("reasoning_start_token", "<think>")
+    end_token = generation_kwargs.pop("reasoning_end_token", "</think>")
+    space_char = generation_kwargs.pop("space_char", "Ġ")
+
+    requests = []
+    steps = (
+        max(map(len, questionnaires))
+        if presentation == QuestionnairePresentation.SINGLE_ITEM
+        else 1
+    )
+
+    for step in range(steps):
+        current = _get_current_batch(questionnaires, step)
+
+        if presentation == QuestionnairePresentation.SINGLE_ITEM:
+            systems, prompts, questions, methods = _prepare_single_item_batch(
+                current, step, inference_mode
+            )
+            item_ids = [prompt.get_question_item_id(step) for prompt in current.values()]
+        else:
+            systems, prompts, methods = _prepare_battery_batch(
+                current, step, item_separator, inference_mode
+            )
+            questions, item_ids = prompts, [-1] * len(prompts)
+
+        kwargs = dict(generation_kwargs)
+        logprob_config = _update_logprob_kwargs(methods, kwargs)
+
+        batch_validation.validate_step(inference_mode, prompts, methods, logprob_config)
+
+        if inference_mode == "completion":
+            if logprob_config:
+                kwargs.pop("top_logprobs", None)
+                kwargs["logprobs"] = logprob_config.top_logprobs
+
+            schemas = [None] * len(methods)
+        else:
+            schemas = _create_structured_params(len(methods), methods)
+
+        seeds = utils.generate_seeds(seed, len(prompts))
+
+        for index, (
+            survey_id,
+            item_id,
+            system,
+            prompt,
+            question,
+            method,
+            schema,
+            request_seed,
+        ) in enumerate(
+            zip(current, item_ids, systems, prompts, questions, methods, schemas, seeds)
+        ):
+            if inference_mode == "completion":
+                body = {
+                    "model": client_model_name,
+                    "prompt": prompt,
+                    "seed": request_seed,
+                    **kwargs,
+                }
+            else:
+                messages = [{"role": "user", "content": build_user_content(prompt)}]
+
+                if system is not None:
+                    messages.insert(0, {"role": "system", "content": system})
+
+                body = _build_chat_request(
+                    client_model_name, messages, request_seed, schema, method, **kwargs
+                )
+
+            # SDK extra_body parameters belong directly in the JSON request body.
+
+            extra = body.pop("extra_body", None)
+
+            if extra:
+                body.update(extra)
+
+            batch_validation.validate_body(body)
+
+            if provider == "anthropic":
+                body = provider_batch._claude_body(body)
+
+            requests.append(
+                {
+                    "custom_id": f"survey-{survey_id}-step-{step}-request-{index}",
+                    "method": "POST",
+                    "url": (
+                        "/v1/messages"
+                        if provider == "anthropic"
+                        else (
+                            "/v1/chat/completions"
+                            if inference_mode == "chat"
+                            else "/v1/completions"
+                        )
+                    ),
+                    "body": body,
+                    "survey_id": survey_id,
+                    "item_id": snapshot(item_id),
+                    "question": snapshot(question),
+                    "logprobs": bool(logprob_config),
+                    "logprob_config": snapshot(logprob_config),
+                }
+            )
+
+    manifest = {
+        "provider": provider,
+        "qstn_version": __version__,
+        "presentation": presentation.value,
+        "inference_mode": inference_mode,
+        "endpoint": requests[0]["url"],
+        "questionnaires": snapshots,
+        "reasoning_tokens": [start_token, end_token],
+        "space_char": space_char,
+        "requests": requests,
+    }
+
+    return provider_batch._submit(model, job_file, manifest)
+
+
+def submit_survey_single_item_batch(
+    model: AsyncOpenAI | AsyncAnthropic,
+    llm_prompts: LLMPrompt | list[LLMPrompt],
+    client_model_name: str,
+    job_file: str | Path,
+    seed: int = 42,
+    inference_mode: InferenceMode = "chat",
+    **generation_kwargs: Any,
+) -> provider_batch.BatchSurveyJob:
+    """Submit a single-item survey to the provider Batch API for deferred processing.
+
+    Args:
+        model: AsyncOpenAI | AsyncAnthropic client with Batch API access.
+        llm_prompts: Questionnaire or questionnaires; independent items are submitted together.
+        client_model_name: Provider model supporting the selected Batch endpoint.
+        job_file: New JSON job file containing requests and questionnaire snapshots.
+        seed: Base seed for OpenAI; ignored for Claude, which has no seed parameter.
+        inference_mode: Chat or text completion mode.
+        generation_kwargs: Provider parameters. Claude defaults to max_tokens=1024 and
+            supports chat only; logprobs and constrained choices are unsupported.
+
+    Returns:
+        Saved job handle. Python can exit; collection needs only the client and job file.
+
+    Raises:
+        ValueError: If questionnaires or generation settings are unsupported.
+        TypeError: If the client or questionnaire objects cannot be persisted.
+        FileExistsError: If job_file already exists.
+        BatchJobError: If remote submission has an uncertain outcome.
+    """
+
+    return _submit_survey_batch(
+        model,
+        llm_prompts,
+        client_model_name,
+        job_file,
+        QuestionnairePresentation.SINGLE_ITEM,
+        seed,
+        inference_mode,
+        "\n",
+        generation_kwargs,
+    )
+
+
+def submit_survey_battery_batch(
+    model: AsyncOpenAI | AsyncAnthropic,
+    llm_prompts: LLMPrompt | list[LLMPrompt],
+    client_model_name: str,
+    job_file: str | Path,
+    seed: int = 42,
+    item_separator: str = "\n",
+    inference_mode: InferenceMode = "chat",
+    **generation_kwargs: Any,
+) -> provider_batch.BatchSurveyJob:
+    """Submit a battery survey to the provider Batch API for deferred processing.
+
+    Args:
+        model: AsyncOpenAI | AsyncAnthropic client with Batch API access.
+        llm_prompts: Questionnaire or questionnaires; each is answered in one request.
+        client_model_name: Provider model supporting the selected Batch endpoint.
+        job_file: New JSON job file containing requests and questionnaire snapshots.
+        seed: Base seed for OpenAI; ignored for Claude.
+        item_separator: Separator between questions in the battery prompt.
+        inference_mode: Chat or text completion mode.
+        generation_kwargs: Provider parameters. Claude defaults to max_tokens=1024 and
+            supports chat only; logprobs and constrained choices are unsupported.
+
+    Returns:
+        Saved job handle. Collection needs only the client and job file.
+
+    Raises:
+        ValueError: If questionnaires or generation settings are unsupported.
+        TypeError: If the client or questionnaire objects cannot be persisted.
+        FileExistsError: If job_file already exists.
+        BatchJobError: If remote submission has an uncertain outcome.
+    """
+
+    return _submit_survey_batch(
+        model,
+        llm_prompts,
+        client_model_name,
+        job_file,
+        QuestionnairePresentation.BATTERY,
+        seed,
+        inference_mode,
+        item_separator,
+        generation_kwargs,
+    )
+
+
+def get_survey_batch_status(
+    model: AsyncOpenAI | AsyncAnthropic, job_file: str | Path
+) -> provider_batch.BatchSurveyStatus:
+    """Check saved provider batch progress without submitting inference requests.
+
+    Args:
+        model: AsyncOpenAI | AsyncAnthropic client accessing the original provider project.
+        job_file: Job file saved during submission.
+
+    Returns:
+        Aggregate counts, remote statuses, and whether collection can finish.
+
+    Raises:
+        ValueError: If the job file is invalid or incompatible.
+        BatchJobError: If an interrupted submission cannot be identified uniquely.
+    """
+
+    return provider_batch._status(model, job_file)
+
+
+def collect_survey_batch_results(
+    model: AsyncOpenAI | AsyncAnthropic,
+    job_file: str | Path,
+    wait: bool = False,
+    poll_interval: float = 30,
+    print_progress: bool = True,
+    print_conversation: bool = False,
+) -> list[InferenceResult]:
+    """Collect deferred provider batch responses and reconstruct standard survey results.
+
+    Args:
+        model: AsyncOpenAI | AsyncAnthropic client accessing the original provider project.
+        job_file: Saved job; original prompts, CSV files, and local images are not needed.
+        wait: If True, poll until all remote chunks have reached terminal states.
+        poll_interval: Positive seconds between status checks while waiting.
+        print_progress: If True, print processing counts and provider statuses.
+        print_conversation: If True, print saved request messages and generated answers.
+
+    Returns:
+        Standard survey results. Failed requests have explicit error answers; a warning
+        reports their count and structured details remain in the job file.
+
+    Raises:
+        BatchNotReadyError: If remote work is pending and wait is False.
+        BatchJobError: If a provider job fails validation or submission is ambiguous.
+        ValueError: If the manifest, response mapping, or polling interval is invalid.
+    """
+    import warnings
+
+    from .inference.batch_serialization import restore
+    from .logger import tqdm_write
+
+    manifest = provider_batch._collect(model, job_file, wait, poll_interval, print_progress)
+
+    provider_name = "Claude" if manifest.get("provider") == "anthropic" else "OpenAI"
+
+    try:
+        questionnaires = restore(manifest["questionnaires"])
+
+        patterns = [tuple(manifest["reasoning_tokens"])]
+
+        pairs = _initialize_question_response_pairs(questionnaires)
+        failure_count = 0
+
+        for request in manifest["requests"]:
+            record = manifest["responses"].get(request["custom_id"])
+
+            try:
+                if record is None:
+                    raise ValueError(
+                        "No response available; request expired, cancelled, or missing."
+                    )
+
+                answer, logprobs, reasoning = provider_batch._decode_response(
+                    record, manifest["inference_mode"], request["logprobs"], patterns
+                )
+
+                if logprobs is not None:
+                    logprobs = provider_batch._normalize_logprobs(
+                        record,
+                        manifest["inference_mode"],
+                        restore(request["logprob_config"]),
+                        patterns,
+                        manifest["space_char"],
+                    )
+            except (ValueError, KeyError, IndexError, TypeError) as exc:
+                answer, logprobs, reasoning = f"Error: {exc}", None, None
+                failure_count += 1
+
+                if record is not None:
+                    record["collection_error"] = str(exc)
+
+                if record is None:
+                    manifest["responses"][request["custom_id"]] = {
+                        "custom_id": request["custom_id"],
+                        "error": {"code": "missing_response", "message": str(exc)},
+                    }
+
+            pairs[request["survey_id"]][restore(request["item_id"])] = QuestionLLMResponseTuple(
+                restore(request["question"]), answer, logprobs, reasoning
+            )
+
+            if print_conversation:
+                body = request["body"]
+                visible = body.get("messages", body.get("prompt"))
+                tqdm_write(
+                    f"--- provider batch conversation ---\n{visible}\n-- Answer --\n{answer}"
+                )
+
+        provider_batch._write(Path(job_file), manifest)
+
+        results = _finalize_survey_results(questionnaires, pairs)
+    except (KeyError, TypeError, IndexError, AttributeError) as exc:
+        raise ValueError(
+            "Invalid questionnaire or result mapping in provider batch job file."
+        ) from exc
+
+    if failure_count:
+        warnings.warn(
+            f"{failure_count} {provider_name} Batch requests failed; partial results returned. "
+            f"Error details are saved in {job_file}.",
+            RuntimeWarning,
+            stacklevel=2,
+        )
+
+    return results

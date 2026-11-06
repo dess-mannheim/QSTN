@@ -16,6 +16,7 @@ dependencies = [
     "pandas>=2.2.3",
     "pydantic>=2.11.4",
     "openai",
+    "anthropic>=0.79.0",
     "tiktoken",
     "json_repair",
     "tqdm",

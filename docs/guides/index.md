@@ -6,12 +6,16 @@ For core building blocks and placeholder mechanics, start with the [Foundations 
 - [Using Base Models](base_models.ipynb) explains completion-mode inference and shows how
   short prefixes can guide a base model toward the response shape you need.
 
+- [Deferred OpenAI Batch surveys](openai_batch.ipynb) demonstrates submission, saved jobs,
+  and later collection without reconstructing prompts.
+
 <!-- - [Adding Images to Surveys](image_models.ipynb) walks through global and item-specific images
   across single-item, battery, and sequential surveys. -->
 
 ```{toctree}
 :maxdepth: 1
 base_models
+openai_batch
 image_models
 video_audio_models
 tutorial1
