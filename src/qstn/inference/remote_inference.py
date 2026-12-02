@@ -5,6 +5,7 @@ import weakref
 from concurrent.futures import Future
 from typing import Any
 
+from anthropic import AsyncAnthropic
 from openai import AsyncOpenAI
 from tqdm.asyncio import tqdm_asyncio
 
@@ -80,13 +81,13 @@ class _ClientLoopRunner:
             self._thread.join(timeout=5)
 
 
-_CLIENT_LOOP_RUNNERS: weakref.WeakKeyDictionary[AsyncOpenAI, _ClientLoopRunner] = (
+_CLIENT_LOOP_RUNNERS: weakref.WeakKeyDictionary[AsyncOpenAI | AsyncAnthropic, _ClientLoopRunner] = (
     weakref.WeakKeyDictionary()
 )
 _CLIENT_LOOP_RUNNERS_LOCK = threading.Lock()
 
 
-def _get_or_create_runner(client: AsyncOpenAI) -> _ClientLoopRunner:
+def _get_or_create_runner(client: AsyncOpenAI | AsyncAnthropic) -> _ClientLoopRunner:
     with _CLIENT_LOOP_RUNNERS_LOCK:
         runner = _CLIENT_LOOP_RUNNERS.get(client)
 
@@ -320,6 +321,43 @@ def _validate_completion_response_generation_method(
         )
 
 
+def _decode_completion_choice(
+    choice: Any, logprobs: bool, patterns: list[tuple[str, str]]
+) -> tuple[Any, Any, Any]:
+    """Decode completion text, reasoning, and optional token probabilities."""
+    answer, reasoning = parse_reasoning(choice.text, patterns=patterns)
+
+    return (
+        answer,
+        getattr(choice, "logprobs", None) if logprobs else None,
+        reasoning.strip() if reasoning else None,
+    )
+
+
+def _decode_chat_choice(
+    choice: Any, logprobs: bool, patterns: list[tuple[str, str]]
+) -> tuple[Any, Any, Any]:
+    """Decode chat output consistently across immediate and OpenAI Batch execution."""
+    msg = choice.message
+    reasoning = getattr(msg, "reasoning", None) or getattr(msg, "reasoning_content", None)
+
+    if reasoning is None:
+        answer, reasoning = parse_reasoning(msg.content, patterns=patterns)
+        reasoning = reasoning.strip() if reasoning else reasoning
+    else:
+        answer = msg.content
+
+    probabilities = None
+
+    if logprobs and choice.logprobs:
+        probabilities = [
+            [{"token": top.token, "logprob": top.logprob} for top in lp.top_logprobs]
+            for lp in choice.logprobs.content
+        ]
+
+    return answer, probabilities, reasoning
+
+
 async def _run_api_completion_batch_async(
     client: AsyncOpenAI,
     client_model_name: str,
@@ -367,17 +405,73 @@ async def _run_api_completion_batch_async(
             logprob_result.append(None)
             continue
 
-        choice = response.choices[0]
-        final_answer, extracted_reasoning = parse_reasoning(choice.text, patterns=patterns)
-        final_results.append(final_answer)
-        reasoning_output.append(extracted_reasoning.strip() if extracted_reasoning else None)
-
-        if logprob_config and getattr(choice, "logprobs", None):
-            logprob_result.append(choice.logprobs)
-        else:
-            logprob_result.append(None)
+        answer, probabilities, reasoning = _decode_completion_choice(
+            response.choices[0], bool(logprob_config), patterns
+        )
+        final_results.append(answer)
+        logprob_result.append(probabilities)
+        reasoning_output.append(reasoning)
 
     return final_results, logprob_result, reasoning_output
+
+
+def _build_chat_request(
+    client_model_name: str,
+    messages: list[dict[str, Any]],
+    seed: int,
+    sampling_params: Any = None,
+    response_generation_method: ResponseGenerationMethod | None = None,
+    **generation_kwargs: Any,
+) -> dict[str, Any]:
+    """Build the chat request shared by immediate and deferred inference."""
+    request_kwargs = {
+        "model": client_model_name,
+        "messages": messages,
+        "seed": seed,
+        **generation_kwargs,
+    }
+
+    if response_generation_method and response_generation_method.constrain_output:
+        if isinstance(response_generation_method, JSONResponseGenerationMethod):
+            request_kwargs["response_format"] = {
+                "type": "json_schema",
+                "json_schema": {
+                    "name": "json_schema",
+                    "schema": sampling_params,
+                },
+            }
+
+        elif isinstance(response_generation_method, ChoiceResponseGenerationMethod):
+            import warnings
+
+            warnings.warn(
+                "Strict Choice Response Generation is only supported for " "vllm APIs.",
+                stacklevel=2,
+            )
+
+            if True:  # We could use this if we can ensure that the api is vllm.
+                request_kwargs["extra_body"] = {"structured_outputs": {"choice": sampling_params}}
+            else:
+                request_kwargs["response_format"] = {
+                    "type": "json_schema",
+                    "json_schema": {
+                        "name": "Choice",
+                        "strict": True,
+                        "schema": {
+                            "type": "object",
+                            "properties": {
+                                "selection": {
+                                    "type": "string",
+                                    "enum": sampling_params,
+                                }
+                            },
+                            "required": ["selection"],
+                            "additionalProperties": False,
+                        },
+                    },
+                }
+
+    return request_kwargs
 
 
 async def _run_api_batch_async(
@@ -406,54 +500,14 @@ async def _run_api_batch_async(
         **generation_kwargs,
     ):
         async with semaphore:
-            request_kwargs = {
-                "model": client_model_name,
-                "messages": messages,
-                "seed": seed,
+            request_kwargs = _build_chat_request(
+                client_model_name,
+                messages,
+                seed,
+                sampling_params,
+                response_generation_method,
                 **generation_kwargs,
-            }
-
-            if response_generation_method and response_generation_method.constrain_output:
-                if isinstance(response_generation_method, JSONResponseGenerationMethod):
-                    request_kwargs["response_format"] = {
-                        "type": "json_schema",
-                        "json_schema": {
-                            "name": "json_schema",
-                            "schema": sampling_params,
-                        },
-                    }
-
-                elif isinstance(response_generation_method, ChoiceResponseGenerationMethod):
-                    import warnings
-
-                    warnings.warn(
-                        "Strict Choice Response Generation is only supported for " "vllm APIs.",
-                        stacklevel=2,
-                    )
-                    if True:  # We could use this if we can ensure that the api is vllm.
-                        request_kwargs["extra_body"] = {
-                            "structured_outputs": {"choice": sampling_params}
-                        }
-                    else:
-                        request_kwargs["response_format"] = {
-                            "type": "json_schema",
-                            "json_schema": {
-                                "name": "Choice",
-                                "strict": True,
-                                "schema": {
-                                    "type": "object",
-                                    "properties": {
-                                        "selection": {
-                                            "type": "string",
-                                            "enum": sampling_params,
-                                        }
-                                    },
-                                    "required": ["selection"],
-                                    "additionalProperties": False,
-                                },
-                            },
-                        }
-
+            )
             return await client.chat.completions.create(**request_kwargs)
 
     # pbar = tqdm.tqdm if print_progress else lambda x: x
@@ -491,31 +545,12 @@ async def _run_api_batch_async(
             logger.warning("A request failed permanently after all retries: %s", response)
             final_results.append(f"Error: {response}")
         else:
-            msg = response.choices[0].message
-
-            # Automatic reasoning parsing
-            reasoning = getattr(msg, "reasoning", None) or getattr(msg, "reasoning_content", None)
-
-            if reasoning is None:
-                # Fallback to parsing manually
-                final_answer, extracted_reasoning = parse_reasoning(msg.content, patterns=patterns)
-                final_results.append(final_answer)
-                if extracted_reasoning:
-                    reasoning_output.append(extracted_reasoning.strip())
-                else:
-                    reasoning_output.append(extracted_reasoning)
-            else:
-                final_results.append(msg.content)
-                reasoning_output.append(reasoning)
-            if logprob_config and response.choices[0].logprobs:
-                logprob_result.append(
-                    [
-                        [{"token": top.token, "logprob": top.logprob} for top in lp.top_logprobs]
-                        for lp in response.choices[0].logprobs.content
-                    ]
-                )
-            else:
-                logprob_result.append(None)
+            answer, probabilities, reasoning = _decode_chat_choice(
+                response.choices[0], bool(logprob_config), patterns
+            )
+            final_results.append(answer)
+            logprob_result.append(probabilities)
+            reasoning_output.append(reasoning)
 
     return final_results, logprob_result, reasoning_output
 
